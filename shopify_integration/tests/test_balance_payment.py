@@ -263,3 +263,69 @@ class ApplyPaidTerms(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetryOrderRoutesBalanceTopics(unittest.TestCase):
+    """The Retry Order button on an orders/paid log must run the balance flow,
+    not replay Sales Order creation (which would just report 'duplicate')."""
+
+    def setUp(self):
+        frappe_stub.reset()
+        from shopify_integration.shopify_integration.doctype.shopify_log import (
+            shopify_log as sl,
+        )
+        self.sl = sl
+        settings_mod = types.ModuleType(
+            "shopify_integration.shopify_integration.doctype.shopify_settings.shopify_settings")
+        settings_mod.get_settings_for_store = lambda domain: _settings()
+        patched = mock.patch.dict(sys.modules, {settings_mod.__name__: settings_mod})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+        import json
+        self.order = _order()
+        frappe_stub.set_doc("Shopify Log", "LOG-1", {
+            "name": "LOG-1", "topic": "orders/paid", "status": "Skipped",
+            "shop_domain": "notdrones.myshopify.com", "shopify_order_id": "99",
+            "erpnext_sales_order": "", "payload": json.dumps(self.order),
+            "corrected_payload": "",
+        })
+        self.get_doc = mock.patch.object(
+            frappe, "get_doc",
+            side_effect=lambda dt, n=None, **k: types.SimpleNamespace(
+                **frappe_stub.get_doc_values(dt, n),
+                get=lambda key, d=None: frappe_stub.get_doc_values(dt, n).get(key, d)),
+        )
+        self.get_doc.start()
+        self.addCleanup(self.get_doc.stop)
+
+    def test_balance_topic_runs_balance_flow_and_marks_log_processed(self):
+        with mock.patch.object(bp, "process_balance_payment", return_value={
+                "status": "processed", "sales_order": "SO-0001",
+                "sales_invoice": "SINV-1", "payment_entry": "ACC-PAY-9",
+                "terms_changed": True}) as run, \
+             mock.patch.object(bp, "create_payment_entry_from_shopify") as pe:
+            r = self.sl.retry_order("LOG-1")
+        run.assert_called_once()
+        self.assertEqual(r["status"], "balance_processed")
+        self.assertEqual(r["payment_entry"], "ACC-PAY-9")
+        log = frappe_stub.get_doc_values("Shopify Log", "LOG-1")
+        self.assertEqual(log["status"], "Processed")
+        self.assertEqual(log["erpnext_sales_order"], "SO-0001")
+
+    def test_balance_skip_is_recorded_not_raised(self):
+        with mock.patch.object(bp, "process_balance_payment", return_value={
+                "status": "skipped", "reason": "nothing to do"}):
+            r = self.sl.retry_order("LOG-1")
+        self.assertEqual(r["status"], "balance_skipped")
+        log = frappe_stub.get_doc_values("Shopify Log", "LOG-1")
+        self.assertEqual(log["status"], "Skipped")
+        self.assertIn("nothing to do", log["error_message"])
+
+    def test_balance_failure_marks_log_failed_and_raises(self):
+        with mock.patch.object(bp, "process_balance_payment",
+                               side_effect=RuntimeError("boom")):
+            with self.assertRaises(frappe.ValidationError):
+                self.sl.retry_order("LOG-1")
+        self.assertEqual(
+            frappe_stub.get_doc_values("Shopify Log", "LOG-1")["status"], "Failed")

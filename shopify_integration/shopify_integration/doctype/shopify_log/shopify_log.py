@@ -108,6 +108,47 @@ def _assert_same_order(log, parsed: dict):
         )
 
 
+BALANCE_TOPICS = ("orders/paid", "orders/updated")
+
+
+def _retry_balance_payment(docname: str, order_data: dict, settings) -> dict:
+    """Run the balance-payment flow for a Shopify Log and record the outcome."""
+    from shopify_integration.utils.balance_payment import process_balance_payment
+
+    _prev_ignore = frappe.flags.ignore_permissions
+    try:
+        frappe.flags.ignore_permissions = True
+        result = process_balance_payment(order_data, settings)
+    except Exception as e:
+        frappe.db.rollback()
+        frappe.db.set_value("Shopify Log", docname, {
+            "status":        "Failed",
+            "error_message": f"Balance payment failed: {e}\n\n{frappe.get_traceback()}",
+        })
+        frappe.db.commit()  # nosemgrep: frappe-manual-commit — after rollback; must persist error status in a new transaction
+        frappe.throw(f"Balance payment failed: {e}")
+    finally:
+        frappe.flags.ignore_permissions = _prev_ignore
+
+    if result["status"] == "processed":
+        frappe.db.set_value("Shopify Log", docname, {
+            "status":              "Processed",
+            "error_message":       (f"Balance payment: PE {result['payment_entry'] or '-'}, "
+                                    f"invoice {result.get('sales_invoice') or '-'}, "
+                                    f"terms changed: {result['terms_changed']}"),
+            "erpnext_sales_order": result["sales_order"],
+        })
+        out = {"status": "balance_processed"}
+    else:
+        frappe.db.set_value("Shopify Log", docname, {
+            "status":        "Skipped",
+            "error_message": result["reason"],
+        })
+        out = {"status": "balance_skipped"}
+    frappe.db.commit()  # nosemgrep: frappe-manual-commit — persist the outcome before returning
+    return {**out, **result, "status": out["status"]}
+
+
 @frappe.whitelist()
 def retry_order(docname: str):
     """
@@ -142,7 +183,6 @@ def retry_order(docname: str):
     from shopify_integration.shopify_integration.doctype.shopify_settings.shopify_settings import (
         get_settings_for_store,
     )
-    from shopify_integration.utils.sales_order import create_sales_order_from_shopify
 
     shop_domain = log.shop_domain or order_data.get("shop_domain", "")
     settings = get_settings_for_store(shop_domain)
@@ -151,6 +191,14 @@ def retry_order(docname: str):
             f"No active Shopify Settings found for store '{shop_domain}'. "
             "Check that the store is configured and Enable Sync is turned on."
         )
+
+    # orders/paid and orders/updated logs record the balance of a partially paid
+    # order — replaying them through Sales Order creation would only ever answer
+    # "duplicate", so they go to the balance-payment flow instead.
+    if (log.get("topic") or "") in BALANCE_TOPICS:
+        return _retry_balance_payment(docname, order_data, settings)
+
+    from shopify_integration.utils.sales_order import create_sales_order_from_shopify
 
     # ── Pre-flight duplicate check ────────────────────────────────────────────
     # If a live (non-cancelled) SO already exists for this Shopify order, link

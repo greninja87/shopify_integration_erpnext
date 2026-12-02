@@ -367,6 +367,7 @@ def install():
     frappe.throw = _throw
     frappe.has_permission = lambda *a, **k: True
     frappe.session = types.SimpleNamespace(user="Administrator")
+    frappe.flags = types.SimpleNamespace(ignore_permissions=False)
     frappe.cache = lambda: _Cache()
 
     frappe.db = types.SimpleNamespace(
@@ -375,6 +376,7 @@ def install():
         sql=_db_sql,
         delete=lambda doctype, filters=None, **k: DELETES.append((doctype, dict(filters or {}))),
         commit=lambda: COMMITS.append(1),
+        rollback=lambda: None,
         exists=lambda *a, **k: True,
         has_column=lambda doctype, column: column in COLUMNS.get(doctype, set()),
     )
