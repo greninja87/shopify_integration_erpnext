@@ -113,7 +113,10 @@ BALANCE_TOPICS = ("orders/paid", "orders/updated")
 
 def _retry_balance_payment(docname: str, order_data: dict, settings) -> dict:
     """Run the balance-payment flow for a Shopify Log and record the outcome."""
-    from shopify_integration.utils.balance_payment import process_balance_payment
+    from shopify_integration.utils.balance_payment import (
+        describe_verification,
+        process_balance_payment,
+    )
 
     _prev_ignore = frappe.flags.ignore_permissions
     try:
@@ -135,7 +138,8 @@ def _retry_balance_payment(docname: str, order_data: dict, settings) -> dict:
             "status":              "Processed",
             "error_message":       (f"Balance payment: PE {result['payment_entry'] or '-'}, "
                                     f"invoice {result.get('sales_invoice') or '-'}, "
-                                    f"terms changed: {result['terms_changed']}"),
+                                    f"terms changed: {result['terms_changed']}, "
+                                    f"{describe_verification(result.get('verification'))}"),
             "erpnext_sales_order": result["sales_order"],
         })
         out = {"status": "balance_processed"}

@@ -44,7 +44,7 @@ _SIMILARITY_THRESHOLD = 0.6  # minimum ratio for fuzzy gateway name match
 # ── Public entry point ─────────────────────────────────────────────────────────
 
 def create_payment_entry_from_shopify(so, order: dict, settings, amount_paid=None,
-                                      target=None) -> str:
+                                      target=None, gateway_txn=None) -> str:
     """
     :param so:          Submitted ERPNext Sales Order document
     :param order:       Shopify order payload (dict)
@@ -55,6 +55,9 @@ def create_payment_entry_from_shopify(so, order: dict, settings, amount_paid=Non
                         allocated is the only part still to record.
     :param target:      Document the payment is allocated against — the Sales
                         Invoice when one already exists.  Defaults to `so`.
+    :param gateway_txn: The Shopify transaction that funded THIS payment (balance
+                        flow).  Its gateway — not the order's first one — picks
+                        the account, and its timestamp dates the entry.
     :return:            Payment Entry name, or "" if nothing was created
     """
     # 1. Amount paid (paisa-exact, derived from Shopify totals)
@@ -80,7 +83,12 @@ def create_payment_entry_from_shopify(so, order: dict, settings, amount_paid=Non
         return ""
 
     # 2. Resolve gateway → Mode of Payment + Bank Account
-    mode_of_payment, bank_account, gateway = _resolve_gateway_mapping(order, settings)
+    if gateway_txn:
+        from shopify_integration.utils.gateway_reference import extract_gateway_name
+        mode_of_payment, bank_account, gateway = _resolve_gateway_for_transaction(
+            extract_gateway_name(gateway_txn, order), settings)
+    else:
+        mode_of_payment, bank_account, gateway = _resolve_gateway_mapping(order, settings)
 
     # Bank account is mandatory — MOP is optional.
     if not bank_account:
@@ -258,7 +266,11 @@ def create_payment_entry_from_shopify(so, order: dict, settings, amount_paid=Non
     pe.difference_amount = 0
 
     pe.reference_no   = (order.get("name") or order.get("order_number") or str(order.get("id", "")))[:140]
-    pe.reference_date = _get_order_date(order)
+    pe.reference_date = _txn_date(gateway_txn) or _get_order_date(order)
+    if gateway_txn:
+        posting = _payment_posting_date(gateway_txn, target)
+        if posting:
+            pe.posting_date = posting
 
     # Carry Shopify context forward in remarks for audit
     pe.remarks = (
@@ -360,6 +372,56 @@ def _get_amount_paid(order: dict) -> float:
             return paid
 
     return 0.0
+
+
+def _resolve_gateway_for_transaction(txn_gateway: str, settings):
+    """
+    Mode of Payment + Bank Account for the gateway that actually took ONE payment.
+
+    The balance of a part-paid order is often collected on a different portal
+    from the deposit (Cashfree deposit, PayU balance) while the order's own
+    payment_gateway_names still lists the first one first.  Matching on the
+    transaction's gateway keeps each Payment Entry in the account that received
+    its money.
+
+    Matches by coarse gateway family ("Cards, UPI, NB by PayU India" and "PAYu"
+    are both payu).  An unrecognised gateway returns an EMPTY account rather than
+    a default: the caller then refuses to create the entry, which is better than
+    posting real money to the wrong bank account.
+
+    Returns (mode_of_payment, bank_account, gateway_name_seen).
+    """
+    from shopify_integration.utils.gateway_reference import _gateway_family
+
+    family = _gateway_family(txn_gateway)
+    if family:
+        for row in settings.get("payment_gateway_mapping") or []:
+            if family in (_gateway_family(row.get("shopify_gateway")),
+                          _gateway_family(row.get("tag_contains"))):
+                return (row.get("mode_of_payment") or "",
+                        row.get("bank_account") or "",
+                        txn_gateway)
+    return ("", "", txn_gateway or "")
+
+
+def _txn_date(txn):
+    """Local calendar date (YYYY-MM-DD) in a Shopify transaction's timestamp."""
+    created = ((txn or {}).get("created_at") or "").strip()
+    return created[:10] if len(created) >= 10 else None
+
+
+def _payment_posting_date(txn, target):
+    """
+    Posting date for a balance Payment Entry: the day the money arrived, but
+    never earlier than the document it pays (a payment dated before its own
+    order/invoice confuses the ledger).  None when the transaction carries no
+    usable date — the caller then keeps ERPNext's default.
+    """
+    paid_on = _txn_date(txn)
+    if not paid_on:
+        return None
+    floor = str(target.get("posting_date") or target.get("transaction_date") or "")[:10]
+    return max(paid_on, floor) if floor else paid_on
 
 
 def _resolve_gateway_mapping(order: dict, settings):

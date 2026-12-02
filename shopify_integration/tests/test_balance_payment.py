@@ -65,6 +65,11 @@ def _order(status="paid", total="1000.00", outstanding="0.00"):
             "total_price": total, "total_outstanding": outstanding}
 
 
+PAYU_TXN = {"id": 1, "kind": "sale", "status": "success", "amount": "600.00",
+            "gateway": "Cards, UPI, NB by PayU India",
+            "created_at": "2026-11-14T22:00:06+05:30"}
+
+
 class BalanceDue(unittest.TestCase):
     def test_delta_is_cumulative_paid_minus_already_allocated(self):
         self.assertEqual(bp.balance_due(_order(), 400.0), 600.0)
@@ -88,12 +93,13 @@ class ProcessBalancePayment(unittest.TestCase):
             mock.patch.object(bp, "apply_paid_terms", return_value=True),
             mock.patch.object(bp, "_find_sales_invoice", return_value=None),
             mock.patch.object(bp, "_allocated_to_si", return_value=0.0),
+            mock.patch.object(bp, "_find_balance_transaction", return_value=PAYU_TXN),
         ]
         started = [p.start() for p in patches]
         for p in patches:
             self.addCleanup(p.stop)
         (self.find, self.alloc, self.create_pe, self.terms,
-         self.find_si, self.alloc_si) = started
+         self.find_si, self.alloc_si, self.find_txn) = started
 
     def test_creates_delta_pe_then_switches_terms(self):
         r = bp.process_balance_payment(_order(), _settings())
@@ -143,6 +149,21 @@ class ProcessBalancePayment(unittest.TestCase):
     def test_no_invoice_pe_targets_sales_order(self):
         bp.process_balance_payment(_order(), _settings())
         self.assertIs(self.create_pe.call_args.kwargs["target"], self.so)
+
+    def test_balance_transaction_is_passed_to_the_payment_entry(self):
+        bp.process_balance_payment(_order(), _settings())
+        self.assertIs(self.create_pe.call_args.kwargs["gateway_txn"], PAYU_TXN)
+        self.find_txn.assert_called_once()
+        self.assertEqual(self.find_txn.call_args.args[2], 600.0)
+
+    def test_no_matching_shopify_transaction_means_no_payment_entry(self):
+        # never guess the gateway/account for real money
+        self.find_txn.return_value = None
+        r = bp.process_balance_payment(_order(), _settings())
+        self.assertEqual(r["status"], "skipped")
+        self.assertIn("transaction", r["reason"])
+        self.create_pe.assert_not_called()
+        self.terms.assert_not_called()
 
     def test_skips_when_order_not_fully_paid(self):
         r = bp.process_balance_payment(
@@ -329,3 +350,151 @@ class RetryOrderRoutesBalanceTopics(unittest.TestCase):
                 self.sl.retry_order("LOG-1")
         self.assertEqual(
             frappe_stub.get_doc_values("Shopify Log", "LOG-1")["status"], "Failed")
+
+
+def _txn(amount, gateway, created, kind="sale", status="success", tid=1):
+    return {"id": tid, "kind": kind, "status": status, "amount": amount,
+            "gateway": gateway, "created_at": created}
+
+
+class FindBalanceTransaction(unittest.TestCase):
+    FIRST = _txn("8000.00", "Cashfree Payments", "2026-11-25T11:00:04+05:30", tid=1)
+    BAL = _txn("32000.00", "Cards, UPI, NB by PayU India",
+               "2026-11-30T08:38:52+05:30", tid=2)
+
+    def _find(self, txns, due=32000.0):
+        with mock.patch.object(bp, "get_order_transactions", return_value=txns):
+            return bp._find_balance_transaction(_order(), _settings(), due)
+
+    def test_picks_the_transaction_matching_the_balance_not_the_first_payment(self):
+        self.assertIs(self._find([self.FIRST, self.BAL]), self.BAL)
+
+    def test_ignores_failed_and_non_payment_transactions(self):
+        failed = _txn("32000.00", "PayU", "2026-11-29T10:00:00+05:30",
+                      status="failure", tid=3)
+        auth = _txn("32000.00", "PayU", "2026-11-29T11:00:00+05:30",
+                    kind="authorization", tid=4)
+        self.assertIs(self._find([failed, auth, self.FIRST, self.BAL]), self.BAL)
+
+    def test_latest_wins_when_two_match_the_amount(self):
+        older = _txn("32000.00", "PayU", "2026-11-29T10:00:00+05:30", tid=5)
+        self.assertIs(self._find([older, self.BAL]), self.BAL)
+
+    def test_none_when_only_the_first_payment_exists(self):
+        # balance marked paid by hand in Shopify: no gateway money to attribute
+        self.assertIsNone(self._find([self.FIRST]))
+
+    def test_none_when_amount_does_not_match(self):
+        self.assertIsNone(self._find([self.FIRST, self.BAL], due=31000.0))
+
+    def test_uses_payload_transactions_without_calling_shopify(self):
+        order = dict(_order(), transactions=[self.FIRST, self.BAL])
+        with mock.patch.object(bp, "get_order_transactions") as api:
+            self.assertIs(bp._find_balance_transaction(order, _settings(), 32000.0), self.BAL)
+        api.assert_not_called()
+
+
+class GatewayForTransaction(unittest.TestCase):
+    """The account must follow the transaction that funded the payment."""
+
+    def setUp(self):
+        from shopify_integration.utils import payment_entry as pe
+        self.pe = pe
+        self.settings = _settings(payment_gateway_mapping=[
+            {"shopify_gateway": "Cashfree Payments", "tag_contains": "cashfree",
+             "mode_of_payment": "Cashfree", "bank_account": "CashFree A/C - NDIPL"},
+            {"shopify_gateway": "PAYu", "tag_contains": "payu",
+             "mode_of_payment": "PayU", "bank_account": "PayU Payments Private Limited - NDIPL"},
+        ])
+
+    def test_payu_transaction_resolves_to_the_payu_account(self):
+        mop, acct, gw = self.pe._resolve_gateway_for_transaction(
+            "Cards, UPI, NB by PayU India", self.settings)
+        self.assertEqual(acct, "PayU Payments Private Limited - NDIPL")
+        self.assertEqual(mop, "PayU")
+
+    def test_cashfree_transaction_resolves_to_cashfree(self):
+        _m, acct, _g = self.pe._resolve_gateway_for_transaction(
+            "Cashfree Payments", self.settings)
+        self.assertEqual(acct, "CashFree A/C - NDIPL")
+
+    def test_unknown_gateway_yields_no_account_instead_of_a_guess(self):
+        _m, acct, gw = self.pe._resolve_gateway_for_transaction(
+            "Some New Gateway", self.settings)
+        self.assertEqual(acct, "")
+        self.assertEqual(gw, "Some New Gateway")
+
+
+class PaymentDates(unittest.TestCase):
+    def setUp(self):
+        from shopify_integration.utils import payment_entry as pe
+        self.pe = pe
+
+    def test_transaction_date_is_the_local_date_in_the_timestamp(self):
+        txn = {"created_at": "2026-11-14T22:00:06+05:30"}
+        self.assertEqual(self.pe._txn_date(txn), "2026-11-14")
+
+    def test_posting_date_never_precedes_the_document_being_paid(self):
+        txn = {"created_at": "2026-11-14T22:00:06+05:30"}
+        si = FakeSO(doctype="Sales Invoice", posting_date="2026-11-21")
+        self.assertEqual(self.pe._payment_posting_date(txn, si), "2026-11-21")
+
+    def test_posting_date_is_the_payment_day_when_later_than_the_document(self):
+        txn = {"created_at": "2026-11-30T08:38:52+05:30"}
+        so = FakeSO(transaction_date="2026-11-25")
+        self.assertEqual(self.pe._payment_posting_date(txn, so), "2026-11-30")
+
+    def test_no_timestamp_leaves_posting_date_alone(self):
+        self.assertIsNone(self.pe._payment_posting_date({}, FakeSO()))
+
+
+class VerifyAgainstGateway(unittest.TestCase):
+    """After the entry exists, its amount is checked against the gateway."""
+
+    TXN = {"kind": "sale", "status": "success", "amount": "13599.20",
+           "gateway": "Cards, UPI, NB by PayU India",
+           "created_at": "2026-11-14T22:00:06+05:30"}
+
+    def setUp(self):
+        frappe_stub.reset()
+        frappe_stub.set_doc("Payment Entry", "ACC-PAY-1", {"paid_amount": 13599.2})
+        self.so = FakeSO()
+
+    def test_ok_when_entry_and_gateway_row_agree(self):
+        frappe_stub.SQL_RESULTS["FROM `tabGateway Transaction`"] = [{"name": "GT-1"}]
+        r = bp.verify_against_gateway("ACC-PAY-1", self.TXN, self.so)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["gateway_transactions"], ["GT-1"])
+        self.assertEqual(frappe_stub.ERRORS, [])
+
+    def test_flags_entry_amount_that_differs_from_shopify(self):
+        frappe_stub.set_doc("Payment Entry", "ACC-PAY-1", {"paid_amount": 13000.0})
+        frappe_stub.SQL_RESULTS["FROM `tabGateway Transaction`"] = [{"name": "GT-1"}]
+        r = bp.verify_against_gateway("ACC-PAY-1", self.TXN, self.so)
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("13000.00" in c for c in r["checks"]))
+        self.assertEqual(len(frappe_stub.ERRORS), 1)
+
+    def test_flags_missing_gateway_record(self):
+        frappe_stub.SQL_RESULTS["FROM `tabGateway Transaction`"] = []
+        r = bp.verify_against_gateway("ACC-PAY-1", self.TXN, self.so)
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("Gateway Transaction" in c for c in r["checks"]))
+        self.assertIn("Verification Mismatch", frappe_stub.ERRORS[0][1])
+
+    def test_queries_only_the_matching_gateway_family_and_day(self):
+        seen = {}
+        orig = frappe.db.sql
+
+        def spy(query, params=None, **k):
+            seen.update(params or {})
+            return [{"name": "GT-1"}]
+
+        frappe.db.sql = spy
+        try:
+            bp.verify_against_gateway("ACC-PAY-1", self.TXN, self.so)
+        finally:
+            frappe.db.sql = orig
+        self.assertEqual(seen["provider"], "%payu%")
+        self.assertEqual(seen["day"], "2026-11-14")
+        self.assertEqual(seen["amount"], 13599.2)

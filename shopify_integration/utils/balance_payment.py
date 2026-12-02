@@ -27,6 +27,7 @@ from shopify_integration.utils.payment_entry import (
     _get_amount_paid,
     create_payment_entry_from_shopify,
 )
+from shopify_integration.utils.shopify_api import get_order_transactions
 
 _PAISA = 0.01
 
@@ -76,12 +77,22 @@ def process_balance_payment(order: dict, settings) -> dict:
         return _skip(f"nothing to do for {so.name}: balance already recorded, terms already paid")
 
     pe_name = ""
+    verification = None
     if due > _PAISA:
+        # The transaction that funded THIS payment decides the gateway account,
+        # the reference and the date.  No match -> no entry: guessing would post
+        # real money to the wrong account.
+        txn = _find_balance_transaction(order, settings, due)
+        if not txn:
+            return _skip(
+                f"no successful Shopify transaction matches the balance of {due:.2f} "
+                f"for {so.name}; record this payment manually")
         pe_name = create_payment_entry_from_shopify(
-            so, order, settings, amount_paid=due, target=si or so,
+            so, order, settings, amount_paid=due, target=si or so, gateway_txn=txn,
         )
         if not pe_name:
             return _skip(f"Payment Entry for {so.name} was not created (see Error Log)")
+        verification = verify_against_gateway(pe_name, txn, so)
         for d in docs:
             d.reload()
 
@@ -94,7 +105,90 @@ def process_balance_payment(order: dict, settings) -> dict:
         "sales_invoice": si.name if si else "",
         "payment_entry": pe_name,
         "terms_changed": terms_changed,
+        "verification": verification,
     }
+
+
+_PAYMENT_KINDS = ("sale", "capture")
+
+
+def _find_balance_transaction(order: dict, settings, due: float):
+    """
+    The successful Shopify transaction that collected the balance, or None.
+
+    Matched on AMOUNT (within a paisa), latest first.  Failed attempts and
+    authorizations never count, and neither does the original deposit: it only
+    matches when the balance happens to equal it, and then the latest wins.
+    None when nothing matches — typically a balance marked paid by hand in
+    Shopify, which has no gateway money behind it to attribute.
+    """
+    txns = order.get("transactions") or get_order_transactions(settings, order.get("id"))
+    eligible = [
+        t for t in txns
+        if isinstance(t, dict)
+        and (t.get("kind") or "").strip().lower() in _PAYMENT_KINDS
+        and (t.get("status") or "").strip().lower() == "success"
+        and abs(flt(t.get("amount")) - flt(due)) <= _PAISA
+    ]
+    if not eligible:
+        return None
+    return sorted(eligible, key=lambda t: t.get("created_at") or "")[-1]
+
+
+def verify_against_gateway(pe_name: str, txn: dict, so) -> dict:
+    """
+    After the entry exists, confirm its amount against the gateway itself.
+
+    Two independent checks, both recorded, neither able to undo the entry:
+      * Shopify: the Payment Entry's paid amount equals the transaction amount.
+      * Gateway Transaction (the portal's own record): a Success payment of that
+        amount exists for the same gateway on that day.
+
+    A disagreement goes to the Error Log so it cannot pass silently.
+    """
+    from shopify_integration.utils.gateway_reference import _gateway_family
+
+    amount = flt(txn.get("amount"))
+    result = {"shopify_amount": amount, "checks": [], "ok": True}
+
+    pe_amount = flt(frappe.db.get_value("Payment Entry", pe_name, "paid_amount"))
+    result["payment_entry_amount"] = pe_amount
+    if abs(pe_amount - amount) > _PAISA:
+        result["ok"] = False
+        result["checks"].append(
+            f"Payment Entry {pe_name} is {pe_amount:.2f} but the Shopify "
+            f"transaction is {amount:.2f}")
+
+    family = _gateway_family(txn.get("gateway"))
+    day = (txn.get("created_at") or "")[:10]
+    rows = []
+    if day:
+        rows = frappe.db.sql(
+            """
+            SELECT name
+            FROM `tabGateway Transaction`
+            WHERE provider LIKE %(provider)s
+              AND event_type = 'Payment' AND event_status = 'Success'
+              AND ABS(gross_amount - %(amount)s) < 0.01
+              AND DATE(event_time) = %(day)s
+            """,
+            {"provider": f"%{family}%" if family else "%", "amount": amount, "day": day},
+            as_dict=True,
+        )
+    result["gateway_transactions"] = [r["name"] for r in rows]
+    if not rows:
+        result["ok"] = False
+        result["checks"].append(
+            f"No successful {family or 'gateway'} Gateway Transaction of "
+            f"{amount:.2f} found on {day or 'the payment day'}")
+
+    if not result["ok"]:
+        frappe.log_error(
+            f"Balance payment check failed for {so.name} / {pe_name}:\n"
+            + "\n".join(result["checks"]),
+            "Shopify: Balance Payment Verification Mismatch",
+        )
+    return result
 
 
 def apply_paid_terms(so, settings) -> bool:
@@ -174,7 +268,8 @@ def run_balance_payment_job(log_name: str, order: dict, shop_domain: str):
             update_log_status(
                 log_name, order_id, "Processed", so_name=result["sales_order"],
                 error=f"Balance payment: PE {result['payment_entry'] or '-'}, "
-                      f"terms changed: {result['terms_changed']}",
+                      f"terms changed: {result['terms_changed']}, "
+                      f"{describe_verification(result.get('verification'))}",
             )
         else:
             update_log_status(log_name, order_id, "Skipped", error=result["reason"])
@@ -185,6 +280,16 @@ def run_balance_payment_job(log_name: str, order: dict, shop_domain: str):
         frappe.log_error(tb, f"Shopify: Balance Payment Failed — order {order_id}")
         update_log_status(log_name, order_id, "Failed", error=tb[-1500:])
         frappe.db.commit()  # nosemgrep: frappe-manual-commit — record the failure
+
+
+def describe_verification(verification) -> str:
+    """One line for the Shopify Log: what the gateway cross-check found."""
+    if not verification:
+        return "gateway check: not run (no new payment)"
+    if verification.get("ok"):
+        return (f"gateway check OK ({verification['shopify_amount']:.2f} matches "
+                f"Shopify and {', '.join(verification['gateway_transactions'])})")
+    return "GATEWAY CHECK FAILED: " + "; ".join(verification["checks"])
 
 
 def _skip(reason: str) -> dict:
