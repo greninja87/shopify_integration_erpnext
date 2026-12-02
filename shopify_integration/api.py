@@ -286,7 +286,35 @@ def shopify_webhook():
                 "message": "Enqueued for background processing"
             }
 
-        # ── Unhandled topics (orders/paid, orders/cancelled, orders/fulfilled) ─
+        # ── Balance of a partially paid order ──────────────────────────────────
+        # Shopify fires orders/paid (and orders/updated) once the remaining
+        # balance is collected.  Enqueued, not run inline, for the same 5-second
+        # reason as orders/create; job_name collapses concurrent duplicates.
+        # orders/updated fires for every edit, so only the paid state is queued.
+        if (topic in ("orders/paid", "orders/updated")
+                and (order_data.get("financial_status") or "").lower() == "paid"):
+            shopify_order_id = str(order_data.get("id", ""))
+            frappe.enqueue(
+                "shopify_integration.utils.balance_payment.run_balance_payment_job",
+                queue="default",
+                timeout=300,
+                job_name=f"shopify_balance_{shopify_order_id}",
+                log_name=log_name,
+                order=order_data,
+                shop_domain=shop_domain,
+                enqueue_after_commit=True,
+            )
+            update_log_status(
+                log_name=log_name,
+                shopify_order_id=shopify_order_id,
+                status="Received",
+                error="Balance payment enqueued for background processing.",
+            )
+            frappe.db.commit()  # nosemgrep: frappe-manual-commit — must commit before returning HTTP 200 to Shopify
+            return {"status": "ok", "store": shop_domain, "topic": topic,
+                    "message": "Enqueued for background processing"}
+
+        # ── Unhandled topics (orders/cancelled, orders/fulfilled, other updates) ─
         update_log_status(
             log_name=log_name,
             shopify_order_id=str(order_data.get("id", "")),

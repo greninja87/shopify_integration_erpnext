@@ -50,6 +50,8 @@ INSERTS = []
 HOOKS = {}
 # dotted path -> callable, the targets frappe.call() can resolve
 ATTRS = {}
+# every frappe.db.delete call: (doctype, filters)
+DELETES = []
 # every frappe.call: (dotted_path, kwargs_as_passed, kwargs_actually_received)
 CALLS = []
 
@@ -70,6 +72,7 @@ def reset():
     HOOKS.clear()
     ATTRS.clear()
     CALLS.clear()
+    DELETES.clear()
     META_FIELDS.clear()
     META_FIELDS["Payment Entry"] = {
         "custom_gateway_reference",
@@ -251,6 +254,9 @@ class _NewDoc:
         DB.setdefault(doctype, {}).setdefault(self._values["name"], {}).update(self._values)
         return self
 
+    def db_insert(self, *a, **k):
+        return self.insert()
+
 
 def _get_doc(doctype, name=None, **k):
     # frappe.get_doc({...}) — building a new doc
@@ -367,6 +373,7 @@ def install():
         get_value=_db_get_value,
         set_value=_db_set_value,
         sql=_db_sql,
+        delete=lambda doctype, filters=None, **k: DELETES.append((doctype, dict(filters or {}))),
         commit=lambda: COMMITS.append(1),
         exists=lambda *a, **k: True,
         has_column=lambda doctype, column: column in COLUMNS.get(doctype, set()),

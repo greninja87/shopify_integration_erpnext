@@ -43,23 +43,39 @@ _SIMILARITY_THRESHOLD = 0.6  # minimum ratio for fuzzy gateway name match
 
 # ── Public entry point ─────────────────────────────────────────────────────────
 
-def create_payment_entry_from_shopify(so, order: dict, settings) -> str:
+def create_payment_entry_from_shopify(so, order: dict, settings, amount_paid=None,
+                                      target=None) -> str:
     """
-    :param so:       Submitted ERPNext Sales Order document
-    :param order:    Shopify order payload (dict)
-    :param settings: Shopify Settings document
-    :return:         Payment Entry name, or "" if nothing was created
+    :param so:          Submitted ERPNext Sales Order document
+    :param order:       Shopify order payload (dict)
+    :param settings:    Shopify Settings document
+    :param amount_paid: Override for the amount this PE collects.  Used by the
+                        balance-payment flow (balance_payment.py), where Shopify's
+                        cumulative paid total minus what earlier PEs already
+                        allocated is the only part still to record.
+    :param target:      Document the payment is allocated against — the Sales
+                        Invoice when one already exists.  Defaults to `so`.
+    :return:            Payment Entry name, or "" if nothing was created
     """
     # 1. Amount paid (paisa-exact, derived from Shopify totals)
-    amount_paid = _get_amount_paid(order)
+    if amount_paid is None:
+        amount_paid = _get_amount_paid(order)
     if amount_paid <= 0:
         return ""
 
     # Guard: skip PE creation if the SO is already fully settled (another PE
     # was submitted and linked to this SO, advancing advance_paid to grand_total).
     # Does NOT cap amount_paid — Shopify's total_price is the source of truth.
-    so_total = flt(so.get("rounded_total")) or flt(so.grand_total)
-    so_outstanding = so_total - flt(so.advance_paid or 0)
+    #
+    # When `target` is a Sales Invoice (balance-payment flow, invoice already
+    # raised) the payment is allocated against it, so its own outstanding_amount
+    # is the headroom.
+    target = target or so
+    if target.doctype == "Sales Invoice":
+        so_outstanding = flt(target.outstanding_amount)
+    else:
+        so_total = flt(so.get("rounded_total")) or flt(so.grand_total)
+        so_outstanding = so_total - flt(so.advance_paid or 0)
     if so_outstanding <= 0:
         return ""
 
@@ -141,8 +157,8 @@ def create_payment_entry_from_shopify(so, order: dict, settings) -> str:
         if frappe.session.user in ("Guest", None, ""):
             frappe.session.user = "Administrator"
         pe = get_payment_entry(
-            dt="Sales Order",
-            dn=so.name,
+            dt=target.doctype,
+            dn=target.name,
             bank_account=bank_account,
         )
     finally:
